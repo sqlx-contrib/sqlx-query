@@ -29,7 +29,7 @@ jobs:
       - name: Setup Cachix
         uses: cachix/cachix-action@v18
         with:
-          name: ralch
+          name: nixos-contrib
           # Read only: this repository fetches what the repositories it depends on push.
           skipPush: true
 
@@ -108,7 +108,7 @@ jobs:
       - name: Setup Cachix
         uses: cachix/cachix-action@v18
         with:
-          name: ralch
+          name: nixos-contrib
           # Read only: this repository fetches what the repositories it depends on push.
           skipPush: true
 
