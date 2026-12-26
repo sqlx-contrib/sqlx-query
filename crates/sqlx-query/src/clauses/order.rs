@@ -9,7 +9,9 @@ use crate::QueryResolver;
 /// One `ORDER BY` key's sort direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderDirection {
+    /// Ascending sort order (`ASC`).
     Asc,
+    /// Descending sort order (`DESC`).
     Desc,
 }
 
@@ -60,12 +62,21 @@ impl FromIterator<OrderKey> for OrderByClause {
 /// Errors [`OrderByClause::parse`]/[`OrderByClause::resolve`] can return.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum OrderByClauseError {
+    /// An empty or malformed comma-separated term in the `order_by` input.
     #[error("empty order_by term in `{0}`")]
     EmptyTerm(String),
+    /// A sort direction token other than `asc` or `desc`.
     #[error("invalid sort direction `{direction}` for field `{field}`")]
-    InvalidDirection { field: String, direction: String },
+    InvalidDirection {
+        /// The field name preceding the invalid direction.
+        field: String,
+        /// The unrecognized direction token.
+        direction: String,
+    },
+    /// A field name not present in the `resolve` allow-list.
     #[error("unknown order_by field `{0}`")]
     UnknownField(String),
+    /// A field token that is not a valid SQL identifier.
     #[error("order_by field `{0}` is not an identifier")]
     InvalidField(String),
 }

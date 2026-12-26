@@ -144,9 +144,9 @@ impl QueryLexer {
 
         while i < bytes.len() {
             match bytes[i] {
-                b'\'' => i = skip_quoted(bytes, i, b'\'', quoting.backslash_escapes),
-                b'"' => i = skip_quoted(bytes, i, b'"', quoting.backslash_escapes),
-                b'`' if quoting.backtick_identifiers => i = skip_quoted(bytes, i, b'`', false),
+                b'\'' => i = skip_quoted(sql, i, b'\'', quoting.backslash_escapes),
+                b'"' => i = skip_quoted(sql, i, b'"', quoting.backslash_escapes),
+                b'`' if quoting.backtick_identifiers => i = skip_quoted(sql, i, b'`', false),
                 b'[' if quoting.bracket_identifiers => i = skip_bracketed(bytes, i),
                 b'-' if bytes.get(i + 1) == Some(&b'-') => i = skip_line_comment(bytes, i),
                 b'#' if quoting.hash_line_comments => i = skip_line_comment(bytes, i),
@@ -163,19 +163,25 @@ impl QueryLexer {
                     i = end;
                 }
                 b'$' => {
-                    if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    let preceded_by_ident = i > 0
+                        && bytes
+                            .get(i - 1)
+                            .is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+                    if !preceded_by_ident && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
                         let mut end = i + 1;
                         while bytes.get(end).is_some_and(u8::is_ascii_digit) {
                             end += 1;
                         }
-                        // A number too big for `usize` can't be a placeholder
-                        // anyone meant; leave it as text rather than panicking.
-                        if let Ok(number) = sql[i + 1..end].parse() {
-                            tokens.push(Token::Placeholder(Placeholder::Number {
-                                start: i,
-                                end,
-                                number,
-                            }));
+                        // Placeholders are 1-based ($1..$N); $0 and numbers too
+                        // big for `usize` are left as literal text.
+                        if let Ok(number) = sql[i + 1..end].parse::<usize>() {
+                            if number > 0 {
+                                tokens.push(Token::Placeholder(Placeholder::Number {
+                                    start: i,
+                                    end,
+                                    number,
+                                }));
+                            }
                         }
                         i = end;
                         continue;
@@ -277,12 +283,18 @@ impl QueryLexer {
 /// one and (where the dialect allows it) a backslash as escaping the next
 /// character. An unterminated run swallows the rest of the input, same as
 /// pgxquery.
-fn skip_quoted(bytes: &[u8], start: usize, quote: u8, backslash_escapes: bool) -> usize {
+fn skip_quoted(sql: &str, start: usize, quote: u8, backslash_escapes: bool) -> usize {
+    let bytes = sql.as_bytes();
     let mut i = start + 1;
     while i < bytes.len() {
         let byte = bytes[i];
         if backslash_escapes && byte == b'\\' {
-            i = (i + 2).min(bytes.len());
+            // Advance past `\` and the full UTF-8 character that follows so
+            // `i` always stays on a char boundary.
+            i += 1;
+            if i < bytes.len() {
+                i += sql[i..].chars().next().map_or(1, char::len_utf8);
+            }
             continue;
         }
         if byte == quote {
@@ -292,7 +304,7 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8, backslash_escapes: bool) -
             }
             return i + 1;
         }
-        i += 1;
+        i += sql[i..].chars().next().map_or(1, char::len_utf8);
     }
     i
 }
@@ -554,6 +566,20 @@ mod tests {
                 name: "where".to_owned(),
                 suffix: " AND".to_owned(),
             }]
+        );
+    }
+
+    #[test]
+    fn backslash_before_multibyte_utf8_in_mysql_string_does_not_panic() {
+        let sql = "note = '\\é' AND id = ?";
+        assert_eq!(questions::<sqlx::MySql>(sql), 1);
+    }
+
+    #[test]
+    fn zero_placeholder_and_identifier_embedded_dollar_are_not_placeholders() {
+        assert_eq!(
+            shift("col = $0 AND foo$1 = $1", 2),
+            "col = $0 AND foo$1 = $3"
         );
     }
 }

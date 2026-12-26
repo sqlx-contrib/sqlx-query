@@ -36,10 +36,12 @@ use sqlx_query::{QueryResolver, Value, WhereClause};
 /// Errors [`FilterClause::parse`]/[`FilterClause::resolve`] can return.
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum FilterClauseError {
+    /// The input string is not syntactically valid CEL.
     #[error("{0}")]
     Parse(String),
 
-    #[error("`{0}` has no reading as a condition")]
+    /// The parsed CEL expression has no supported SQL `WHERE` translation.
+    #[error("{0}")]
     Unsupported(String),
 
     /// A literal that does not read as the type a function asks for:
@@ -47,6 +49,7 @@ pub enum FilterClauseError {
     #[error("{0}")]
     InvalidLiteral(String),
 
+    /// A field name referenced by the filter is not present in the `resolve` allow-list.
     #[error("unknown filter field `{0}`")]
     UnknownField(String),
 }
@@ -207,9 +210,8 @@ impl FilterClause {
         let is_null = |node: &cel::IdedExpr| matches!(node.expr, Expr::Literal(LiteralValue::Null));
 
         match (is_null(left), is_null(right)) {
-            (true, true) | (false, false) => {
-                Self::render_binary(call, if is_eq { "=" } else { "<>" }, values)
-            }
+            (true, true) => Ok(if is_eq { "TRUE" } else { "FALSE" }.to_owned()),
+            (false, false) => Self::render_binary(call, if is_eq { "=" } else { "<>" }, values),
             (true, false) => {
                 let sql = Self::render(right, values)?;
                 Ok(format!(
@@ -357,6 +359,12 @@ impl FilterClause {
                 "`in` reads a list on its right".to_owned(),
             ));
         };
+
+        if list.elements.is_empty() {
+            // Still validate the needle expression before short-circuiting.
+            let _ = Self::render(needle, &mut Vec::new())?;
+            return Ok("FALSE".to_owned());
+        }
 
         let needle_sql = Self::render(needle, values)?;
         let mut items = Vec::with_capacity(list.elements.len());
@@ -812,5 +820,24 @@ mod tests {
         assert!(refuses(
             "id == uuid('01234567-89ab-cdef-0123-456789abcdef')"
         ));
+    }
+
+    #[test]
+    fn empty_in_list_renders_false_and_null_equality_renders_boolean_literal() {
+        let empty_in = FilterClause::parse("status in []")
+            .unwrap()
+            .to_where_clause();
+        assert_eq!(empty_in.sql().as_str(), "FALSE");
+        assert!(empty_in.values().is_empty());
+
+        assert_eq!(parsed("null == null"), "TRUE");
+        assert_eq!(parsed("null != null"), "FALSE");
+    }
+
+    #[test]
+    fn unsupported_error_display_is_not_double_wrapped() {
+        let err = FilterClause::parse("size(name) > 3").unwrap_err();
+        let msg = err.to_string();
+        assert_eq!(msg, "`size` has no reading as a condition");
     }
 }

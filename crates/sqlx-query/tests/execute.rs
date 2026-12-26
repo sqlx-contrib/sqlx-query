@@ -275,7 +275,7 @@ async fn reported_arguments_match_what_the_driver_receives() {
 }
 
 /// The ids `query` returns, in order.
-async fn ids(pool: &SqlitePool, query: QueryComposer<sqlx::Sqlite>) -> Vec<i64> {
+async fn ids(pool: &SqlitePool, query: QueryComposer<'_, sqlx::Sqlite>) -> Vec<i64> {
     query
         .build()
         .expect("composes")

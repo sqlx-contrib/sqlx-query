@@ -27,10 +27,15 @@ use crate::CursorError;
 /// last.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
+    /// SQL `NULL`.
     Null,
+    /// A boolean value.
     Bool(bool),
+    /// A 64-bit signed integer.
     Int(i64),
+    /// A 64-bit floating-point number.
     Float(f64),
+    /// A UTF-8 string value.
     String(String),
     /// Microseconds since the Unix epoch.
     ///

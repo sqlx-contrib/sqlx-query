@@ -10,6 +10,7 @@ members = ["crates/*"]
 # (googleapis/release-please#2111). The `linked-versions` plugin is what keeps
 # the two literals in step, so they still move together.
 edition = "2021"
+rust-version = "1.94"
 license = "MIT"
 repository = "https://github.com/sqlx-contrib/sqlx-query"
 
@@ -19,6 +20,9 @@ repository = "https://github.com/sqlx-contrib/sqlx-query"
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
+
+[workspace.lints.rust]
+missing_docs = "deny"
 
 [workspace.dependencies]
 sqlx = { version = "0.9", default-features = false }
