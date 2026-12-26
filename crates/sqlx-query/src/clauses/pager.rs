@@ -85,21 +85,32 @@ pub struct Cursor {
 /// ([`Cursor::parse`]), or reading a bind value off a row.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CursorError {
+    /// The number of boundary values did not match the number of `order_by` keys.
     #[error("expected {expected} cursor values (one per order_by key), got {actual}")]
-    ValueCountMismatch { expected: usize, actual: usize },
+    ValueCountMismatch {
+        /// Expected number of values (one per `order_by` key).
+        expected: usize,
+        /// Actual number of values supplied.
+        actual: usize,
+    },
 
+    /// The token string was not valid URL-safe base64.
     #[error("cursor token is not valid base64")]
     TokenInvalidBase64,
 
+    /// The decoded bytes did not form a valid cursor envelope.
     #[error("malformed cursor token")]
     TokenMalformed,
 
+    /// The token checksum did not match its payload.
     #[error("cursor token checksum mismatch — the token was corrupted or tampered with")]
     TokenChecksumMismatch,
 
+    /// The row did not contain a column matching one of the cursor's `order_by` keys.
     #[error("row has no column named `{0}` for an order_by key")]
     RowColumnMissing(String),
 
+    /// A cursor key column could not be decoded into any supported [`Value`] variant.
     #[error(
         "column `{0}` is not one of the types a cursor can carry (bool, int, float, string, timestamp)"
     )]
@@ -120,11 +131,12 @@ impl Cursor {
         Cursor { keys }
     }
 
-    /// Whether this is the empty cursor: no keys, so no position — the start
-    /// of a traversal, or, on a [`Page`], the end of one.
+    /// Whether this cursor has no position — either no keys at all, or keys
+    /// whose boundary values have not yet been supplied via [`after`](Self::after)
+    /// or [`after_row`](Self::after_row).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.keys.is_empty() || self.keys.iter().any(|k| k.value.is_none())
     }
 
     /// Decodes a `page_token` string produced by [`encode`](Self::encode)
@@ -154,6 +166,10 @@ impl Cursor {
 
         let wire: CursorToken =
             postcard::from_bytes(&bytes).map_err(|_| CursorError::TokenMalformed)?;
+
+        if wire.cursor.keys.iter().any(|key| key.value.is_none()) {
+            return Err(CursorError::TokenMalformed);
+        }
 
         if checksum_of(&wire.cursor) != wire.checksum {
             return Err(CursorError::TokenChecksumMismatch);
@@ -258,46 +274,66 @@ impl Cursor {
     /// `(k1 OP1 v1) OR (k1 = v1 AND k2 OP2 v2) OR ...`, where `OPi` is `>`
     /// for an ascending key and `<` for a descending one.
     ///
-    /// # Panics
+    /// Returns an empty [`WhereClause`] when the cursor is
+    /// [empty](Self::is_empty) (including an unpositioned cursor created via
+    /// [`Cursor::new`] before [`after`](Self::after)).
     ///
-    /// If any key's value is unset — unreachable through this type's public
-    /// API, since only [`after`](Self::after) and [`parse`](Self::parse) set
-    /// values, and both always set all of them together.
+    /// `Value::Null` boundary keys use `IS NULL` for equality in prior key
+    /// branches, and `IS NOT NULL` (ascending) / `FALSE` (descending) for the
+    /// comparison branch, avoiding SQL `= NULL` / `> NULL` (`UNKNOWN`).
     #[must_use]
     pub fn to_where_clause(&self) -> WhereClause {
+        if self.is_empty() {
+            return WhereClause::default();
+        }
+
+        // Assign 1-based placeholder numbers only to non-NULL key values.
+        let mut placeholder_nums: Vec<Option<usize>> = Vec::with_capacity(self.keys.len());
+        let mut bound_values: Vec<Value> = Vec::with_capacity(self.keys.len());
+        for key in &self.keys {
+            match key.value.as_ref() {
+                Some(Value::Null) | None => placeholder_nums.push(None),
+                Some(val) => {
+                    bound_values.push(val.clone());
+                    placeholder_nums.push(Some(bound_values.len()));
+                }
+            }
+        }
+
         let mut branches = Vec::with_capacity(self.keys.len());
         for i in 0..self.keys.len() {
             let mut conditions = Vec::with_capacity(i + 1);
-            for prior in &self.keys[..i] {
-                conditions.push(format!(
-                    "{} = ${}",
-                    prior.order.column(),
-                    placeholder_index(&self.keys, prior)
-                ));
+            for (j, prior) in self.keys[..i].iter().enumerate() {
+                if let Some(idx) = placeholder_nums[j] {
+                    conditions.push(format!("{} = ${idx}", prior.order.column()));
+                } else {
+                    conditions.push(format!("{} IS NULL", prior.order.column()));
+                }
             }
             let key = &self.keys[i];
-            let op = match key.order.direction() {
-                OrderDirection::Asc => '>',
-                OrderDirection::Desc => '<',
-            };
-            conditions.push(format!(
-                "{} {op} ${}",
-                key.order.column(),
-                placeholder_index(&self.keys, key)
-            ));
+            if let Some(idx) = placeholder_nums[i] {
+                let op = match key.order.direction() {
+                    OrderDirection::Asc => '>',
+                    OrderDirection::Desc => '<',
+                };
+                conditions.push(format!("{} {op} ${idx}", key.order.column()));
+            } else {
+                match key.order.direction() {
+                    OrderDirection::Asc => {
+                        conditions.push(format!("{} IS NOT NULL", key.order.column()));
+                    }
+                    OrderDirection::Desc => {
+                        conditions.push("FALSE".to_owned());
+                    }
+                }
+            }
             branches.push(format!("({})", conditions.join(" AND ")));
         }
 
         let sql = branches.join(" OR ");
-        self.keys
-            .iter()
-            .fold(WhereClause::new(sql), |where_by, key| {
-                where_by.bind_value(
-                    key.value
-                        .clone()
-                        .expect("Cursor::to_where_clause called before after() set all values"),
-                )
-            })
+        bound_values
+            .into_iter()
+            .fold(WhereClause::new(sql), WhereClause::bind_value)
     }
 }
 
@@ -403,13 +439,6 @@ pub struct Page<R> {
     /// `next_page_token` — or the [empty](Cursor::is_empty) cursor on the
     /// last page, which encodes as the empty token.
     pub cursor: Cursor,
-}
-
-/// `key`'s 1-based position in `keys` — its placeholder number, since
-/// each key's value is bound once and referenced by number wherever it
-/// recurs across the OR branches.
-fn placeholder_index(keys: &[CursorKey], key: &CursorKey) -> usize {
-    keys.iter().position(|k| std::ptr::eq(k, key)).unwrap() + 1
 }
 
 /// XORed into the checksum on both [`Cursor::encode`] and
@@ -605,5 +634,48 @@ mod tests {
 
         let payload = postcard::to_allocvec(&cursor).unwrap();
         assert_ne!(checksum_of(&cursor), crc32(&payload));
+    }
+
+    #[test]
+    fn unpositioned_cursor_does_not_panic_on_encode_or_to_where_clause() {
+        let order_by = OrderByClause::parse("rank desc, id asc").unwrap();
+        let unpositioned = Cursor::new(order_by.clone());
+
+        assert!(unpositioned.is_empty());
+        assert_eq!(unpositioned.encode(), "");
+        assert!(unpositioned.to_where_clause().is_empty());
+        assert_eq!(unpositioned.to_order_by_clause(), order_by);
+    }
+
+    #[test]
+    fn parse_rejects_token_with_missing_key_value() {
+        let order_by = OrderByClause::parse("rank desc").unwrap();
+        let unpositioned = Cursor::new(order_by);
+        let forged = CursorToken {
+            checksum: checksum_of(&unpositioned),
+            cursor: unpositioned,
+        };
+        let bytes = postcard::to_allocvec(&forged).unwrap();
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+
+        assert_eq!(
+            Cursor::parse(&token).unwrap_err(),
+            CursorError::TokenMalformed
+        );
+    }
+
+    #[test]
+    fn null_cursor_boundary_uses_is_null_instead_of_equals_null() {
+        let order_by = OrderByClause::parse("rank asc, id asc").unwrap();
+        let cursor = Cursor::new(order_by)
+            .after(vec![Value::Null, Value::Int(7)])
+            .unwrap();
+        let where_by = cursor.to_where_clause();
+
+        assert_eq!(
+            where_by.sql().as_str(),
+            "(rank IS NOT NULL) OR (rank IS NULL AND id > $1)"
+        );
+        assert_eq!(where_by.values(), &[Value::Int(7)]);
     }
 }

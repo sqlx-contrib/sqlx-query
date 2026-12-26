@@ -3,6 +3,7 @@ name = "sqlx-query-cel"
 description = "Reads an AIP-160 filter written in CEL into a sqlx-query WhereClause"
 version = "0.1.0" # literal, not inherited -- see [workspace.package]
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "README.md"

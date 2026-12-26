@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::marker::PhantomData;
 
 use crate::lexer::{Placeholder, QueryLexer, Token};
@@ -35,7 +36,9 @@ pub enum Error {
         "query references {placeholders} placeholder(s), but {arguments} argument(s) are bound"
     )]
     BindMismatch {
+        /// Number of placeholders referenced by the query.
         placeholders: usize,
+        /// Number of bound arguments supplied.
         arguments: usize,
     },
 
@@ -49,7 +52,10 @@ pub enum Error {
     /// supports. Silently dropping it is how a
     /// [`Cursor`] ends up returning page one forever.
     #[error("a {name} clause was set, but the base query has no /* query.{name} */ slot")]
-    MissingSlot { name: &'static str },
+    MissingSlot {
+        /// The missing slot name (e.g. `"where"` or `"order_by"`).
+        name: &'static str,
+    },
 
     /// `order_by` was set to something that doesn't match the
     /// `OrderByClause` the [`Cursor`] passed to
@@ -68,7 +74,10 @@ pub enum Error {
     /// is one this crate should let through quietly, and no sqlc-generated
     /// query for these dialects produces one.
     #[error("base query uses the numbered placeholder ${number}, but this dialect's is `?`")]
-    UnsupportedPlaceholder { number: usize },
+    UnsupportedPlaceholder {
+        /// The `$N` placeholder number encountered.
+        number: usize,
+    },
 }
 
 /// [`QueryComposer::compose`]'s output: SQL text with every slot
@@ -109,8 +118,8 @@ impl<DB: sqlx::Database> QueryStatement<DB> {
 /// `pgx-contrib/pgxquery` port. `sql` is never parsed structurally, only
 /// scanned once for its own slots; it may contain any syntax
 /// the target driver accepts.
-pub struct QueryComposer<DB: QueryDialect> {
-    sql: &'static str,
+pub struct QueryComposer<'a, DB: QueryDialect> {
+    sql: Cow<'a, str>,
     arguments: Vec<QueryArgument<DB>>,
     where_by: Vec<WhereClause>,
     order_by: Vec<OrderByClause>,
@@ -118,7 +127,7 @@ pub struct QueryComposer<DB: QueryDialect> {
     _dialect: PhantomData<fn() -> DB>,
 }
 
-impl<DB: QueryDialect> QueryComposer<DB> {
+impl<'a, DB: QueryDialect> QueryComposer<'a, DB> {
     /// Starts composing `sql` — a base query the caller already wrote,
     /// containing zero or more `/* query.where */`/`/* query.order_by */`
     /// slots. `sql` is never parsed structurally, so it may
@@ -126,9 +135,9 @@ impl<DB: QueryDialect> QueryComposer<DB> {
     /// slots are ever touched, and only once, by
     /// [`compose`](Self::compose)/[`build`](Self::build).
     #[must_use]
-    pub fn new(sql: &'static str) -> Self {
+    pub fn new(sql: impl Into<Cow<'a, str>>) -> Self {
         QueryComposer {
-            sql,
+            sql: sql.into(),
             arguments: Vec::new(),
             where_by: Vec::new(),
             order_by: Vec::new(),
@@ -249,7 +258,7 @@ impl<DB: QueryDialect> QueryComposer<DB> {
     pub fn compose(self) -> Result<QueryStatement<DB>, Error> {
         let syntax = DB::syntax();
         let lexer = QueryLexer::new(syntax);
-        let tokens = lexer.scan(self.sql);
+        let tokens = lexer.scan(&self.sql);
 
         if !syntax.placeholder.is_number() {
             if let Some(number) = tokens.iter().find_map(Token::placeholder_number) {
@@ -465,7 +474,7 @@ impl<DB: QueryDialect> QueryComposer<DB> {
     }
 }
 
-impl<DB> QueryComposer<DB>
+impl<DB> QueryComposer<'_, DB>
 where
     DB: QueryDialect,
     Value: sqlx::Type<DB> + sqlx::Encode<'static, DB>,

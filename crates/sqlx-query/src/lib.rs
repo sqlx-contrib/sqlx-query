@@ -34,6 +34,7 @@ pub use value::Value;
 /// every `impl QueryResolver` lives with the implementing type, so this
 /// file is the only place this trait's definition itself belongs.
 pub trait QueryResolver: Sized {
+    /// Error returned when a field name cannot be resolved against the allow-list.
     type Error;
 
     /// # Errors
